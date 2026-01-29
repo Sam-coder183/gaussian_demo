@@ -23,7 +23,7 @@ struct GaussianSplat;
 struct ReferenceCube;
 
 #[derive(Component)]
-struct CoordinateAxis;
+struct CoordinateAxis(Vec3);
 
 #[derive(Component)]
 struct ToggleCubeButton;
@@ -36,6 +36,39 @@ struct FilePickerTask(Task<Option<PathBuf>>);
 
 #[derive(Resource, Default)]
 struct LoadedPlyPath(Option<String>);
+
+#[derive(Resource)]
+struct MouseLookEnabled(bool);
+
+impl Default for MouseLookEnabled {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
+#[derive(Resource, Default)]
+struct ModelRotation {
+    pitch: f32,  // X axis
+    yaw: f32,    // Y axis  
+    roll: f32,   // Z axis
+}
+
+#[derive(Component)]
+struct GizmoAxis {
+    axis: Vec3,
+}
+
+#[derive(Component)]
+struct RotateButton {
+    axis: Vec3, // Which axis to rotate around
+    direction: f32, // +1 or -1 for direction
+}
+
+#[derive(Component)]
+struct ToggleMouseLookButton;
+
+#[derive(Component)]
+struct MouseLookStatusText;
 
 #[derive(Component)]
 struct OrbitCamera {
@@ -63,8 +96,10 @@ fn main() {
         .add_plugins(GaussianSplattingPlugin)
         .add_plugins(FrameTimeDiagnosticsPlugin::default())
         .init_resource::<LoadedPlyPath>()
-        .add_systems(Startup, (setup, setup_ui))
-        .add_systems(Update, (orbit_camera_controller, toggle_cursor_lock, update_debug_ui, handle_cube_toggle, handle_load_ply_button, poll_file_picker, handle_ply_loading))
+        .init_resource::<MouseLookEnabled>()
+        .init_resource::<ModelRotation>()
+        .add_systems(Startup, (setup, setup_ui, setup_gizmo_camera))
+        .add_systems(Update, (orbit_camera_controller, toggle_cursor_lock, update_debug_ui, handle_cube_toggle, handle_load_ply_button, poll_file_picker, handle_ply_loading, update_gizmo_camera, handle_gizmo_click, handle_rotate_button, handle_toggle_mouse_look, apply_model_rotation))
         .run();
 }
 
@@ -76,13 +111,14 @@ fn setup(
 ) {
     let splat_position = Vec3::new(0.0, 0.0, 0.0);
     
-    // Spawn the gaussian cloud - don't add Transform, the plugin handles it
+    // Spawn the gaussian cloud with Transform for rotation
     commands.spawn((
         PlanarGaussian3dHandle(asset_server.load("go_trimmed.ply")),
         CloudSettings {
             global_scale: 1.0,
             ..default()
         },
+        Transform::default(),
         GaussianSplat,
     ));
 
@@ -108,7 +144,7 @@ fn setup(
             ..default()
         })),
         Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)),
-        CoordinateAxis,
+        CoordinateAxis(Vec3::X),
     ));
     
     // Y axis - Green
@@ -120,7 +156,7 @@ fn setup(
             ..default()
         })),
         Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
-        CoordinateAxis,
+        CoordinateAxis(Vec3::Y),
     ));
     
     // Z axis - Blue
@@ -132,7 +168,7 @@ fn setup(
             ..default()
         })),
         Transform::from_translation(Vec3::new(0.0, 0.0, 1.0)),
-        CoordinateAxis,
+        CoordinateAxis(Vec3::Z),
     ));
 
     // Add orbit camera with GaussianCamera for splat rendering
@@ -232,6 +268,29 @@ fn setup_ui(mut commands: Commands) {
                 TextColor(Color::srgb(0.9, 0.9, 0.9)),
             ));
         });
+        
+        // Toggle Mouse Look button
+        parent.spawn((
+            Button,
+            Node {
+                padding: UiRect::all(Val::Px(8.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.4, 0.15, 0.4)),
+            ToggleMouseLookButton,
+        )).with_children(|button| {
+            button.spawn((
+                Text::new("Mouse Look: ON"),
+                TextFont {
+                    font_size: 14.0,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.9, 0.9, 0.9)),
+                MouseLookStatusText,
+            ));
+        });
     });
 }
 
@@ -283,21 +342,30 @@ fn update_debug_ui(
 }
 
 // Orbit camera controller with mouse (FPS-style controls)
+#[allow(deprecated)]
 fn orbit_camera_controller(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut mouse_motion: EventReader<MouseMotion>,
     mut camera_query: Query<(&mut Transform, &mut OrbitCamera), With<Camera3d>>,
     time: Res<Time>,
+    mouse_look: Res<MouseLookEnabled>,
+    cursor_query: Query<&CursorOptions>,
 ) {
     let Ok((mut transform, mut orbit)) = camera_query.single_mut() else {
         return;
     };
     
-    // Mouse rotation (always active - FPS style)
-    for motion in mouse_motion.read() {
-        orbit.yaw -= motion.delta.x * 0.003;
-        orbit.pitch -= motion.delta.y * 0.003;
-        orbit.pitch = orbit.pitch.clamp(-1.5, 1.5);
+    // Check if cursor is visible (UI mode) - don't rotate if so
+    let cursor_visible = cursor_query.single().map(|c| c.visible).unwrap_or(false);
+    
+    // Mouse rotation (only when mouse look is enabled and cursor not visible)
+    if mouse_look.0 && !cursor_visible {
+        for motion in mouse_motion.read() {
+            orbit.yaw -= motion.delta.x * 0.003;
+            orbit.pitch -= motion.delta.y * 0.003;
+            // Allow nearly full pitch rotation for viewing upside-down models
+            orbit.pitch = orbit.pitch.clamp(-std::f32::consts::FRAC_PI_2 + 0.01, std::f32::consts::FRAC_PI_2 - 0.01);
+        }
     }
     
     // Zoom with Q/E
@@ -499,7 +567,576 @@ fn handle_ply_loading(
                 global_scale: 1.0,
                 ..default()
             },
+            Transform::default(),
             GaussianSplat,
         ));
+    }
+}
+
+fn setup_gizmo_camera(mut commands: Commands) {
+    // Create UI-based gizmo in the upper left corner
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(10.0),
+            top: Val::Px(10.0),
+            width: Val::Px(140.0),
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::FlexStart,
+            align_items: AlignItems::Center,
+            padding: UiRect::all(Val::Px(5.0)),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.1, 0.1, 0.1, 0.9)),
+    )).with_children(|parent| {
+        // Title
+        parent.spawn((
+            Text::new("View"),
+            TextFont { font_size: 12.0, ..default() },
+            TextColor(Color::srgb(0.7, 0.7, 0.7)),
+        ));
+        
+        // === Snap to axis views ===
+        // Top row (Y+)
+        parent.spawn((
+            Button,
+            Node {
+                width: Val::Px(35.0),
+                height: Val::Px(22.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                margin: UiRect::all(Val::Px(1.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.2, 0.6, 0.2)),
+            GizmoAxis { axis: Vec3::Y },
+        )).with_children(|btn| {
+            btn.spawn((
+                Text::new("Top"),
+                TextFont { font_size: 10.0, ..default() },
+                TextColor(Color::WHITE),
+            ));
+        });
+        
+        // Middle row (X-, Front, X+)
+        parent.spawn(Node {
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::Center,
+            ..default()
+        }).with_children(|row| {
+            // Left view
+            row.spawn((
+                Button,
+                Node {
+                    width: Val::Px(35.0),
+                    height: Val::Px(22.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    margin: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.6, 0.2, 0.2)),
+                GizmoAxis { axis: Vec3::NEG_X },
+            )).with_children(|btn| {
+                btn.spawn((
+                    Text::new("Left"),
+                    TextFont { font_size: 10.0, ..default() },
+                    TextColor(Color::WHITE),
+                ));
+            });
+            
+            // Front view
+            row.spawn((
+                Button,
+                Node {
+                    width: Val::Px(35.0),
+                    height: Val::Px(22.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    margin: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.2, 0.2, 0.6)),
+                GizmoAxis { axis: Vec3::Z },
+            )).with_children(|btn| {
+                btn.spawn((
+                    Text::new("Front"),
+                    TextFont { font_size: 10.0, ..default() },
+                    TextColor(Color::WHITE),
+                ));
+            });
+            
+            // Right view
+            row.spawn((
+                Button,
+                Node {
+                    width: Val::Px(35.0),
+                    height: Val::Px(22.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    margin: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.6, 0.2, 0.2)),
+                GizmoAxis { axis: Vec3::X },
+            )).with_children(|btn| {
+                btn.spawn((
+                    Text::new("Right"),
+                    TextFont { font_size: 10.0, ..default() },
+                    TextColor(Color::WHITE),
+                ));
+            });
+        });
+        
+        // Bottom and Back row
+        parent.spawn(Node {
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::Center,
+            ..default()
+        }).with_children(|row| {
+            // Bottom view
+            row.spawn((
+                Button,
+                Node {
+                    width: Val::Px(35.0),
+                    height: Val::Px(22.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    margin: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.2, 0.6, 0.2)),
+                GizmoAxis { axis: Vec3::NEG_Y },
+            )).with_children(|btn| {
+                btn.spawn((
+                    Text::new("Bot"),
+                    TextFont { font_size: 10.0, ..default() },
+                    TextColor(Color::WHITE),
+                ));
+            });
+            
+            // Back view
+            row.spawn((
+                Button,
+                Node {
+                    width: Val::Px(35.0),
+                    height: Val::Px(22.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    margin: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.2, 0.2, 0.6)),
+                GizmoAxis { axis: Vec3::NEG_Z },
+            )).with_children(|btn| {
+                btn.spawn((
+                    Text::new("Back"),
+                    TextFont { font_size: 10.0, ..default() },
+                    TextColor(Color::WHITE),
+                ));
+            });
+        });
+        
+        // Separator
+        parent.spawn((
+            Node {
+                width: Val::Px(120.0),
+                height: Val::Px(1.0),
+                margin: UiRect::vertical(Val::Px(4.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.4, 0.4, 0.4)),
+        ));
+        
+        // Flip 180° button - for upside-down models
+        parent.spawn((
+            Button,
+            Node {
+                width: Val::Px(120.0),
+                height: Val::Px(26.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                margin: UiRect::all(Val::Px(2.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.6, 0.3, 0.1)),
+            RotateButton { axis: Vec3::X, direction: 2.0 }, // 2.0 = 180 degrees
+        )).with_children(|btn| {
+            btn.spawn((
+                Text::new("Flip Model 180°"),
+                TextFont { font_size: 11.0, ..default() },
+                TextColor(Color::WHITE),
+            ));
+        });
+        
+        // Separator
+        parent.spawn((
+            Node {
+                width: Val::Px(120.0),
+                height: Val::Px(1.0),
+                margin: UiRect::vertical(Val::Px(4.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.4, 0.4, 0.4)),
+        ));
+        
+        // === 90° Rotation controls ===
+        parent.spawn((
+            Text::new("Rotate Model 90°"),
+            TextFont { font_size: 10.0, ..default() },
+            TextColor(Color::srgb(0.7, 0.7, 0.7)),
+        ));
+        
+        // Pitch controls (rotate around X axis - tilt up/down)
+        parent.spawn(Node {
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        }).with_children(|row| {
+            row.spawn((
+                Text::new("Pitch"),
+                TextFont { font_size: 9.0, ..default() },
+                TextColor(Color::srgb(0.5, 0.5, 0.5)),
+                Node { width: Val::Px(30.0), ..default() },
+            ));
+            
+            row.spawn((
+                Button,
+                Node {
+                    width: Val::Px(25.0),
+                    height: Val::Px(20.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    margin: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.5, 0.3, 0.1)),
+                RotateButton { axis: Vec3::X, direction: 1.0 },
+            )).with_children(|btn| {
+                btn.spawn((
+                    Text::new("↑"),
+                    TextFont { font_size: 14.0, ..default() },
+                    TextColor(Color::WHITE),
+                ));
+            });
+            
+            row.spawn((
+                Button,
+                Node {
+                    width: Val::Px(25.0),
+                    height: Val::Px(20.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    margin: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.5, 0.3, 0.1)),
+                RotateButton { axis: Vec3::X, direction: -1.0 },
+            )).with_children(|btn| {
+                btn.spawn((
+                    Text::new("↓"),
+                    TextFont { font_size: 14.0, ..default() },
+                    TextColor(Color::WHITE),
+                ));
+            });
+        });
+        
+        // Yaw controls (rotate around Y axis - turn left/right)
+        parent.spawn(Node {
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        }).with_children(|row| {
+            row.spawn((
+                Text::new("Yaw"),
+                TextFont { font_size: 9.0, ..default() },
+                TextColor(Color::srgb(0.5, 0.5, 0.5)),
+                Node { width: Val::Px(30.0), ..default() },
+            ));
+            
+            row.spawn((
+                Button,
+                Node {
+                    width: Val::Px(25.0),
+                    height: Val::Px(20.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    margin: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.1, 0.4, 0.5)),
+                RotateButton { axis: Vec3::Y, direction: 1.0 },
+            )).with_children(|btn| {
+                btn.spawn((
+                    Text::new("←"),
+                    TextFont { font_size: 14.0, ..default() },
+                    TextColor(Color::WHITE),
+                ));
+            });
+            
+            row.spawn((
+                Button,
+                Node {
+                    width: Val::Px(25.0),
+                    height: Val::Px(20.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    margin: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.1, 0.4, 0.5)),
+                RotateButton { axis: Vec3::Y, direction: -1.0 },
+            )).with_children(|btn| {
+                btn.spawn((
+                    Text::new("→"),
+                    TextFont { font_size: 14.0, ..default() },
+                    TextColor(Color::WHITE),
+                ));
+            });
+        });
+        
+        // Roll controls (rotate around Z axis - tilt sideways) - for upside down
+        parent.spawn(Node {
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        }).with_children(|row| {
+            row.spawn((
+                Text::new("Roll"),
+                TextFont { font_size: 9.0, ..default() },
+                TextColor(Color::srgb(0.5, 0.5, 0.5)),
+                Node { width: Val::Px(30.0), ..default() },
+            ));
+            
+            row.spawn((
+                Button,
+                Node {
+                    width: Val::Px(25.0),
+                    height: Val::Px(20.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    margin: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.4, 0.1, 0.5)),
+                RotateButton { axis: Vec3::Z, direction: 1.0 },
+            )).with_children(|btn| {
+                btn.spawn((
+                    Text::new("↶"),
+                    TextFont { font_size: 14.0, ..default() },
+                    TextColor(Color::WHITE),
+                ));
+            });
+            
+            row.spawn((
+                Button,
+                Node {
+                    width: Val::Px(25.0),
+                    height: Val::Px(20.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    margin: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.4, 0.1, 0.5)),
+                RotateButton { axis: Vec3::Z, direction: -1.0 },
+            )).with_children(|btn| {
+                btn.spawn((
+                    Text::new("↷"),
+                    TextFont { font_size: 14.0, ..default() },
+                    TextColor(Color::WHITE),
+                ));
+            });
+        });
+    });
+}
+
+fn update_gizmo_camera() {
+    // No longer needed with UI-based gizmo
+}
+
+fn handle_gizmo_click(
+    mut interaction_query: Query<
+        (&Interaction, &mut BackgroundColor, &GizmoAxis),
+        (Changed<Interaction>, With<Button>, Without<RotateButton>)
+    >,
+    mut camera_query: Query<&mut OrbitCamera, With<Camera3d>>,
+) {
+    for (interaction, mut color, gizmo_axis) in &mut interaction_query {
+        let base_color = if gizmo_axis.axis.x.abs() > 0.5 {
+            Color::srgb(0.6, 0.2, 0.2) // Red for X
+        } else if gizmo_axis.axis.y.abs() > 0.5 {
+            Color::srgb(0.2, 0.6, 0.2) // Green for Y
+        } else {
+            Color::srgb(0.2, 0.2, 0.6) // Blue for Z
+        };
+        
+        match *interaction {
+            Interaction::Pressed => {
+                *color = BackgroundColor(Color::WHITE);
+                
+                let Ok(mut orbit) = camera_query.single_mut() else { return };
+                
+                // Set camera orientation based on which axis was clicked
+                if gizmo_axis.axis == Vec3::X {
+                    // Look along +X (Right view)
+                    orbit.yaw = -std::f32::consts::FRAC_PI_2;
+                    orbit.pitch = 0.0;
+                } else if gizmo_axis.axis == Vec3::NEG_X {
+                    // Look along -X (Left view)
+                    orbit.yaw = std::f32::consts::FRAC_PI_2;
+                    orbit.pitch = 0.0;
+                } else if gizmo_axis.axis == Vec3::Y {
+                    // Look from above (Top view)
+                    orbit.pitch = std::f32::consts::FRAC_PI_2 - 0.01;
+                    orbit.yaw = 0.0;
+                } else if gizmo_axis.axis == Vec3::NEG_Y {
+                    // Look from below (Bottom view)
+                    orbit.pitch = -std::f32::consts::FRAC_PI_2 + 0.01;
+                    orbit.yaw = 0.0;
+                } else if gizmo_axis.axis == Vec3::Z {
+                    // Front view
+                    orbit.yaw = 0.0;
+                    orbit.pitch = 0.0;
+                } else if gizmo_axis.axis == Vec3::NEG_Z {
+                    // Back view
+                    orbit.yaw = std::f32::consts::PI;
+                    orbit.pitch = 0.0;
+                }
+            }
+            Interaction::Hovered => {
+                *color = BackgroundColor(base_color.lighter(0.2));
+            }
+            Interaction::None => {
+                *color = BackgroundColor(base_color);
+            }
+        }
+    }
+}
+
+fn handle_rotate_button(
+    mut interaction_query: Query<
+        (&Interaction, &mut BackgroundColor, &RotateButton),
+        (Changed<Interaction>, With<Button>)
+    >,
+    mut model_rotation: ResMut<ModelRotation>,
+) {
+    for (interaction, mut color, rotate_btn) in &mut interaction_query {
+        let base_color = if rotate_btn.axis == Vec3::X && rotate_btn.direction.abs() > 1.5 {
+            Color::srgb(0.6, 0.3, 0.1) // Orange-brown for flip 180
+        } else if rotate_btn.axis == Vec3::X {
+            Color::srgb(0.5, 0.3, 0.1) // Orange for pitch
+        } else if rotate_btn.axis == Vec3::Y {
+            Color::srgb(0.1, 0.4, 0.5) // Cyan for yaw
+        } else {
+            Color::srgb(0.4, 0.1, 0.5) // Purple for roll
+        };
+        
+        match *interaction {
+            Interaction::Pressed => {
+                *color = BackgroundColor(Color::WHITE);
+                
+                let step = std::f32::consts::FRAC_PI_2 * rotate_btn.direction; // 90 degrees (or 180 if direction=2)
+                
+                if rotate_btn.axis == Vec3::X {
+                    // Pitch - rotate model around X axis
+                    model_rotation.pitch += step;
+                } else if rotate_btn.axis == Vec3::Y {
+                    // Yaw - rotate model around Y axis
+                    model_rotation.yaw += step;
+                } else if rotate_btn.axis == Vec3::Z {
+                    // Roll - rotate model around Z axis
+                    model_rotation.roll += step;
+                }
+            }
+            Interaction::Hovered => {
+                *color = BackgroundColor(base_color.lighter(0.2));
+            }
+            Interaction::None => {
+                *color = BackgroundColor(base_color);
+            }
+        }
+    }
+}
+
+fn apply_model_rotation(
+    model_rotation: Res<ModelRotation>,
+    mut splat_query: Query<&mut Transform, With<GaussianSplat>>,
+    mut cube_query: Query<&mut Transform, (With<ReferenceCube>, Without<GaussianSplat>, Without<CoordinateAxis>)>,
+    mut axes_query: Query<(&mut Transform, &CoordinateAxis), (Without<GaussianSplat>, Without<ReferenceCube>)>,
+) {
+    // Only update if rotation changed
+    if !model_rotation.is_changed() {
+        return;
+    }
+    
+    // Create rotation quaternion from euler angles
+    let rotation = Quat::from_euler(
+        EulerRot::XYZ,
+        model_rotation.pitch,
+        model_rotation.yaw,
+        model_rotation.roll,
+    );
+    
+    // Apply rotation to gaussian splat
+    for mut transform in &mut splat_query {
+        transform.rotation = rotation;
+    }
+    
+    // Apply rotation to reference cube
+    if let Ok(mut transform) = cube_query.single_mut() {
+        transform.rotation = rotation;
+    }
+    
+    // Apply rotation to coordinate axes (they need special handling to stay at origin)
+    for (mut transform, axis_marker) in &mut axes_query {
+        // Get original axis position before rotation
+        let original_pos = if axis_marker.0.x.abs() > 0.5 {
+            Vec3::new(1.0, 0.0, 0.0) // X axis
+        } else if axis_marker.0.y.abs() > 0.5 {
+            Vec3::new(0.0, 1.0, 0.0) // Y axis
+        } else {
+            Vec3::new(0.0, 0.0, 1.0) // Z axis
+        };
+        
+        transform.rotation = rotation;
+        transform.translation = rotation * original_pos;
+    }
+}
+
+fn handle_toggle_mouse_look(
+    mut interaction_query: Query<
+        (&Interaction, &mut BackgroundColor),
+        (Changed<Interaction>, With<ToggleMouseLookButton>)
+    >,
+    mut text_query: Query<&mut Text, With<MouseLookStatusText>>,
+    mut mouse_look: ResMut<MouseLookEnabled>,
+) {
+    for (interaction, mut color) in &mut interaction_query {
+        match *interaction {
+            Interaction::Pressed => {
+                *color = BackgroundColor(Color::srgb(0.5, 0.2, 0.5));
+                // Toggle mouse look
+                mouse_look.0 = !mouse_look.0;
+                
+                // Update button text
+                if let Ok(mut text) = text_query.single_mut() {
+                    text.0 = if mouse_look.0 {
+                        "Mouse Look: ON".to_string()
+                    } else {
+                        "Mouse Look: OFF".to_string()
+                    };
+                }
+            }
+            Interaction::Hovered => {
+                *color = BackgroundColor(Color::srgb(0.5, 0.2, 0.5));
+            }
+            Interaction::None => {
+                *color = BackgroundColor(Color::srgb(0.4, 0.15, 0.4));
+            }
+        }
     }
 }
